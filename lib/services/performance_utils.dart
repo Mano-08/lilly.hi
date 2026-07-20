@@ -12,7 +12,7 @@ class InferenceQueue {
 
   Future<T> run<T>(
     Future<T> Function() task, {
-    Duration timeout = const Duration(seconds: 120),
+    Duration timeout = const Duration(seconds: 90),
   }) {
     final completer = Completer<T>();
 

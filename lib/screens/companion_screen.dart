@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -14,17 +16,35 @@ class CompanionScreen extends StatefulWidget {
 
 class _CompanionScreenState extends State<CompanionScreen>
     with WidgetsBindingObserver {
+  Timer? _loadingTimer;
+  int _loadingSeconds = 0;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       context.read<GemmaCompanionService>().initialize();
+      _startLoadingTimer();
+    });
+  }
+
+  void _startLoadingTimer() {
+    _loadingTimer?.cancel();
+    _loadingSeconds = 0;
+    _loadingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final service = context.read<GemmaCompanionService>();
+      if (service.modelReady) {
+        _loadingTimer?.cancel();
+        _loadingTimer = null;
+      }
+      if (mounted) setState(() => _loadingSeconds++);
     });
   }
 
   @override
   void dispose() {
+    _loadingTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -37,11 +57,19 @@ class _CompanionScreenState extends State<CompanionScreen>
     }
   }
 
+  String _formatElapsed(int seconds) {
+    if (seconds < 60) return '${seconds}s';
+    final m = seconds ~/ 60;
+    final s = seconds % 60;
+    return '${m}m ${s.toString().padLeft(2, '0')}s';
+  }
+
   @override
   Widget build(BuildContext context) {
     return Consumer<GemmaCompanionService>(
       builder: (context, service, _) {
-        if (service.phase == SessionPhase.loading) {
+        // Show loading screen until model is fully ready.
+        if (!service.modelReady) {
           return Scaffold(
             backgroundColor: const Color(0xFF0D1117),
             body: Center(
@@ -50,32 +78,127 @@ class _CompanionScreenState extends State<CompanionScreen>
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const CircularProgressIndicator(color: Color(0xFF58A6FF)),
-                    const SizedBox(height: 24),
+                    // Animated logo orb
+                    Container(
+                      width: 80,
+                      height: 80,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: const Color(0xFF58A6FF).withValues(alpha: 0.15),
+                        border: Border.all(color: const Color(0xFF58A6FF), width: 2),
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFF58A6FF).withValues(alpha: 0.3),
+                            blurRadius: 24,
+                            spreadRadius: 4,
+                          ),
+                        ],
+                      ),
+                      child: const CircularProgressIndicator(
+                        color: Color(0xFF58A6FF),
+                        strokeWidth: 2.5,
+                      ),
+                    ),
+                    const SizedBox(height: 28),
                     const Text(
                       'Lilly',
                       style: TextStyle(
                         color: Colors.white,
-                        fontSize: 24,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 28,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.2,
                       ),
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'On-device AI Companion',
+                      style: TextStyle(
+                        color: Color(0xFF58A6FF),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w400,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                    const SizedBox(height: 24),
                     Text(
                       service.statusMessage,
                       textAlign: TextAlign.center,
                       style: TextStyle(
-                        color: Colors.white.withOpacity(0.7),
+                        color: Colors.white.withValues(alpha: 0.75),
                         fontSize: 14,
+                        height: 1.5,
                       ),
                     ),
+                    // Progress bar for download
                     if (service.loadProgress > 0 && service.loadProgress < 100)
                       Padding(
+                        padding: const EdgeInsets.only(top: 20),
+                        child: Column(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: LinearProgressIndicator(
+                                value: service.loadProgress / 100,
+                                color: const Color(0xFF58A6FF),
+                                backgroundColor: Colors.white12,
+                                minHeight: 6,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '${service.loadProgress}%',
+                              style: const TextStyle(
+                                color: Color(0xFF58A6FF),
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    // Elapsed time counter — shows the app is alive
+                    if (_loadingSeconds > 2)
+                      Padding(
                         padding: const EdgeInsets.only(top: 16),
-                        child: LinearProgressIndicator(
-                          value: service.loadProgress / 100,
-                          color: const Color(0xFF58A6FF),
-                          backgroundColor: Colors.white12,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.timer_outlined,
+                                size: 14, color: Colors.white.withValues(alpha: 0.35)),
+                            const SizedBox(width: 4),
+                            Text(
+                              _formatElapsed(_loadingSeconds),
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.35),
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    // First-launch hint
+                    if (_loadingSeconds > 10)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF238636).withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: const Color(0xFF238636).withValues(alpha: 0.3),
+                            ),
+                          ),
+                          child: const Text(
+                            '⚡ First launch loads the AI engine into memory.\nThis takes 1–3 minutes. Subsequent launches are faster.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Color(0xFF3FB950),
+                              fontSize: 12,
+                              height: 1.5,
+                            ),
+                          ),
                         ),
                       ),
                     if (service.storageNote != null) ...[
@@ -307,6 +430,21 @@ class _MainStage extends StatelessWidget {
           ),
         ),
 
+        // ── Tap-to-interrupt button ──────────────────────────────────────
+        // Appears only when Lilly is speaking. Android's OS blocks the mic
+        // during TTS, so a tap button is the reliable interrupt mechanism.
+        if (service.modelSpeaking)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 200,
+            child: Center(
+              child: _InterruptButton(
+                onTap: service.interruptSpeaking,
+              ),
+            ),
+          ),
+
         Positioned(
           left: 12,
           right: 12,
@@ -318,35 +456,156 @@ class _MainStage extends StatelessWidget {
   }
 }
 
-class _InterruptedBanner extends StatelessWidget {
+class _InterruptedBanner extends StatefulWidget {
   const _InterruptedBanner();
 
   @override
+  State<_InterruptedBanner> createState() => _InterruptedBannerState();
+}
+
+class _InterruptedBannerState extends State<_InterruptedBanner>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _anim;
+  late Animation<Offset> _slide;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 300),
+    )..forward();
+    _slide = Tween<Offset>(
+      begin: const Offset(0, -0.5),
+      end: Offset.zero,
+    ).animate(CurvedAnimation(parent: _anim, curve: Curves.easeOut));
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return Material(
-      color: const Color(0xFF3D2A14),
-      borderRadius: BorderRadius.circular(12),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.front_hand, color: Color(0xFFF0883E), size: 18),
-            const SizedBox(width: 8),
-            const Text(
-              'Interrupted',
-              style: TextStyle(
-                color: Color(0xFFF0883E),
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
+    return SlideTransition(
+      position: _slide,
+      child: Material(
+        color: Colors.transparent,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF3D1F00),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFF0883E).withValues(alpha: 0.6)),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFFF0883E).withValues(alpha: 0.25),
+                blurRadius: 16,
+                spreadRadius: 2,
               ),
-            ),
-          ],
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.pan_tool_alt, color: Color(0xFFF0883E), size: 18),
+              const SizedBox(width: 8),
+              const Text(
+                'Interrupted — listening',
+                style: TextStyle(
+                  color: Color(0xFFF0883E),
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
+
+/// Pulsing red button shown while Lilly is speaking.
+/// Tap it to cut her off instantly.
+class _InterruptButton extends StatefulWidget {
+  const _InterruptButton({required this.onTap});
+  final VoidCallback onTap;
+
+  @override
+  State<_InterruptButton> createState() => _InterruptButtonState();
+}
+
+class _InterruptButtonState extends State<_InterruptButton>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _pulse;
+
+  @override
+  void initState() {
+    super.initState();
+    _pulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    )..repeat(reverse: true);
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _pulse,
+      builder: (context, child) {
+        final glow = 8.0 + _pulse.value * 16.0;
+        return GestureDetector(
+          onTap: widget.onTap,
+          child: Container(
+            width: 80,
+            height: 80,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: const Color(0xFFF85149).withValues(alpha: 0.15 + _pulse.value * 0.1),
+              border: Border.all(
+                color: const Color(0xFFF85149),
+                width: 2.5,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFFF85149).withValues(alpha: 0.5),
+                  blurRadius: glow,
+                  spreadRadius: 2,
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: const [
+                Icon(Icons.stop_rounded, color: Color(0xFFF85149), size: 30),
+                SizedBox(height: 2),
+                Text(
+                  'Tap to stop',
+                  style: TextStyle(
+                    color: Color(0xFFF85149),
+                    fontSize: 9,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 
 class _ProactiveBanner extends StatelessWidget {
   const _ProactiveBanner({required this.message, required this.onDismiss});

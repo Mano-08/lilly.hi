@@ -3,9 +3,9 @@ import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
+import 'package:lilly/services/performance_utils.dart';
 
 import '../models/companion_models.dart';
-// import 'performance_utils.dart';
 
 typedef ProactiveObservationCallback = void Function(String observation);
 typedef FrameResponseCallback = void Function(String response, {required bool fromInstruction});
@@ -26,7 +26,7 @@ class WatchService extends ChangeNotifier {
     this.onFrameResponse,
     this.onInstructionStale,
     this.shouldSkipFrame,
-    this.frameInterval = const Duration(seconds: 5),
+    this.frameInterval = const Duration(seconds: 8),
   })  : _analyzeFrame = analyzeFrame,
         _camera = camera;
 
@@ -190,20 +190,20 @@ class WatchService extends ChangeNotifier {
         '${hasInstruction ? "(instruction)" : "(proactive)"}...',
       );
       final text = await _analyzeFrame(
-        imageBytes: bytes,
-        prompt: prompt,
-        systemInstruction: systemInstruction,
-      );
+  imageBytes: bytes,
+  prompt: prompt,
+  systemInstruction: systemInstruction,
+);
 
-      if (generation != _analysisGeneration) {
-        debugPrint('[WatchService] Frame $frameNo stale after inference — skip');
-        if (hasInstruction && _queuedInstruction == null) {
-          onInstructionStale?.call();
-        }
-        return;
-      }
+if (generation != _analysisGeneration) {
+  debugPrint('[WatchService] Frame $frameNo stale after inference — skip');
+  if (hasInstruction && _queuedInstruction == null) {
+    onInstructionStale?.call();
+  }
+  return;
+}
 
-      debugPrint('[WatchService] Frame $frameNo result: $text');
+debugPrint('[WatchService] Frame $frameNo result: $text');
 
       if (!hasInstruction) {
         if (_recentNotes.contains(text)) return;

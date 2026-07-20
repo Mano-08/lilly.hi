@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_gemma/flutter_gemma.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:speech_to_text/speech_recognition_result.dart' as stt show SpeechRecognitionResult;
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import '../models/companion_models.dart';
@@ -27,12 +28,17 @@ class GemmaCompanionService extends ChangeNotifier {
   dynamic _model;
   WatchService? _watchService;
   CameraController? _cameraController;
+  DateTime? _modelLoadStartTime;
+  bool _isStartingListen = false;      // prevents concurrent listen() calls
+  Timer? _listenRestartTimer;          // debounces restarts to avoid error_busy
+  DateTime? _lastListenAttempt;        // tracks last listen start time
 
   CompanionMode _mode = CompanionMode.fieldCompanion;
-  SessionPhase _phase = SessionPhase.idle;
+  // Start as loading so the very first frame shows the loading screen.
+  SessionPhase _phase = SessionPhase.loading;
   String _sourceLanguage = 'en';
   String _targetLanguage = 'es';
-  String _statusMessage = 'Loading local Gemma model...';
+  String _statusMessage = 'Initializing...';
   String? _proactiveAlert;
   String? _storageNote;
   String _liveTranscript = '';
@@ -62,6 +68,8 @@ class GemmaCompanionService extends ChangeNotifier {
   String? get proactiveAlert => _proactiveAlert;
   String? get storageNote => _storageNote;
   int get loadProgress => _loadProgress;
+  Duration get modelLoadElapsed =>
+      _modelLoadStartTime != null ? DateTime.now().difference(_modelLoadStartTime!) : Duration.zero;
   String get liveTranscript => _liveTranscript;
   bool get isLive => _isLive;
   bool get awaitingInstruction => _awaitingInstruction;
@@ -96,43 +104,107 @@ class GemmaCompanionService extends ChangeNotifier {
     await [Permission.microphone, Permission.camera].request();
   }
 
-  Future<void> _initSpeech() async {
-    final available = await _speech.initialize(
-      onStatus: (status) {
-        debugPrint('[Speech] status: $status');
-        if (status == 'listening' && _phase != SessionPhase.awaitingInstruction) {
+  String _lastPartialTranscript = '';
+bool _partialConsumed = true; // true = nothing pending to salvage
+int _busyRetryCount = 0;
+static const _baseRestartDelay = Duration(milliseconds: 700);
+static const _maxRestartDelay = Duration(milliseconds: 4000);
+
+Duration _nextRestartDelay() {
+  final ms = _baseRestartDelay.inMilliseconds * (1 << _busyRetryCount.clamp(0, 3));
+  return Duration(milliseconds: ms.clamp(_baseRestartDelay.inMilliseconds, _maxRestartDelay.inMilliseconds));
+}
+
+Future<void> _initSpeech() async {
+  final available = await _speech.initialize(
+    onStatus: (status) {
+      debugPrint('[Speech] status: $status');
+
+      if (status == 'listening') {
+        _busyRetryCount = 0;
+        if (_phase != SessionPhase.awaitingInstruction) {
           _phase = SessionPhase.listening;
           _notifyThrottled();
         }
-        if (status == 'notListening' && _isLive && !_modelSpeaking) {
-          unawaited(_ensureListening());
-        }
-      },
-      onError: (error) => debugPrint('[Speech] error: $error'),
-    );
-    debugPrint('[Speech] available: $available');
+        return;
+      }
+
+      // Session ended (either 'notListening' or the terminal 'done').
+      // On some OEM builds this happens with NO error and NO final result —
+      // salvage whatever partial transcript we had, so speech isn't lost.
+      if (status == 'done') {
+        _trySalvagePartial(reason: 'status:done');
+      }
+
+      if ((status == 'notListening' || status == 'done') && _isLive && !_modelSpeaking) {
+        _scheduleListenRestart(_nextRestartDelay());
+      }
+    },
+    onError: (error) {
+      debugPrint('[Speech] error: ${error.errorMsg} (permanent: ${error.permanent})');
+      if (!_isLive || _modelSpeaking) return;
+
+      if (error.errorMsg.contains('no_match')) {
+        _trySalvagePartial(reason: 'error:no_match');
+      }
+      if (error.errorMsg.contains('busy')) _busyRetryCount++;
+
+      _scheduleListenRestart(_nextRestartDelay());
+    },
+  );
+  debugPrint('[Speech] available: $available');
+}
+
+/// Called from onStatus('done') or onError('no_match'). Both paths can fire
+/// for the same session — _partialConsumed prevents double-processing.
+void _trySalvagePartial({required String reason}) {
+  if (_partialConsumed) return;
+  final salvaged = _lastPartialTranscript.trim();
+  if (salvaged.isEmpty) return;
+
+  _partialConsumed = true;
+  _lastPartialTranscript = '';
+  _liveTranscript = '';
+  _userSpeaking = false;
+
+  debugPrint('🎤 [Speech] SALVAGED via $reason → "$salvaged"');
+  notifyListeners();
+
+  if (_mode == CompanionMode.liveTranslate) {
+    unawaited(_handleTranslateSpeech(salvaged));
+  } else {
+    unawaited(_handleFieldCompanionSpeech(salvaged));
+  }
+}
+
+  /// Schedule a single debounced listen restart. Cancels any pending restart.
+  void _scheduleListenRestart(Duration delay) {
+    _listenRestartTimer?.cancel();
+    _listenRestartTimer = Timer(delay, () => unawaited(_ensureListening()));
   }
 
-  Future<void> _initTts() async {
-    await _tts.setSpeechRate(0.48);
-    await _tts.setVolume(1.0);
-    _tts.setStartHandler(() {
-      _modelSpeaking = true;
-      _phase = SessionPhase.speaking;
-      _notifyThrottled();
-    });
-    _tts.setCompletionHandler(() {
-      _modelSpeaking = false;
-      if (_isLive && _phase == SessionPhase.speaking) _setReadyStatus();
-      _notifyThrottled();
-      unawaited(_ensureListening());
-    });
-    _tts.setCancelHandler(() {
-      _modelSpeaking = false;
-      _notifyThrottled();
-      unawaited(_ensureListening());
-    });
-  }
+  static const _restartDelayAfterSpeaking = Duration(milliseconds: 500);
+
+Future<void> _initTts() async {
+  await _tts.setSpeechRate(0.48);
+  await _tts.setVolume(1.0);
+  _tts.setStartHandler(() {
+    _modelSpeaking = true;
+    _phase = SessionPhase.speaking;
+    _notifyThrottled();
+  });
+  _tts.setCompletionHandler(() {
+    _modelSpeaking = false;
+    if (_isLive && _phase == SessionPhase.speaking) _setReadyStatus();
+    _notifyThrottled();
+    _scheduleListenRestart(_restartDelayAfterSpeaking); // was: unawaited(_ensureListening())
+  });
+  _tts.setCancelHandler(() {
+    _modelSpeaking = false;
+    _notifyThrottled();
+    _scheduleListenRestart(_restartDelayAfterSpeaking); // was: unawaited(_ensureListening())
+  });
+}
 
   void _setReadyStatus() {
     _phase = _awaitingInstruction
@@ -155,6 +227,7 @@ class GemmaCompanionService extends ChangeNotifier {
     _phase = SessionPhase.loading;
     _loadProgress = 0;
     _statusMessage = 'Checking for cached model...';
+    _modelLoadStartTime = DateTime.now();
     notifyListeners();
 
     try {
@@ -163,7 +236,7 @@ class GemmaCompanionService extends ChangeNotifier {
           _loadProgress = p;
           _statusMessage = p < 100
               ? 'Downloading model... $p%'
-              : 'Loading model into memory...';
+              : 'Preparing model files...';
           notifyListeners();
         },
       );
@@ -173,8 +246,7 @@ class GemmaCompanionService extends ChangeNotifier {
             'Freed ${storage.freedMb} MB (${storage.duplicatesRemoved + storage.orphansRemoved} duplicates removed)';
       }
 
-      _statusMessage =
-          'Loading Gemma into memory (first launch may take 1-3 min)...';
+      _statusMessage = 'Loading AI engine into memory...';
       notifyListeners();
 
       // Let the loading UI paint before the heavy native engine init.
@@ -191,7 +263,10 @@ class GemmaCompanionService extends ChangeNotifier {
         },
         onInstructionStale: _onInstructionStale,
         shouldSkipFrame: _shouldSkipWatchFrame,
-        frameInterval: const Duration(seconds: 5),
+        // 8s gives the model time to finish inference before the next frame
+        // fires. At 5s, frames piled up in the InferenceQueue causing cascading
+        // latency. Gemma 4 vision on mobile takes ~3-6s per frame.
+        frameInterval: const Duration(seconds: 8),
       );
 
       _modelReady = true;
@@ -235,7 +310,9 @@ class GemmaCompanionService extends ChangeNotifier {
         chat = await _model.createChat(
           supportImage: true,
           systemInstruction: systemInstruction,
-          maxOutputTokens: 128,
+          // 48 tokens is enough for a one-sentence proactive observation.
+          // Using 128 made the model run far longer than needed for short answers.
+          maxOutputTokens: 48,
         );
         await chat.addQueryChunk(Message.withImages(
           text: prompt,
@@ -370,6 +447,9 @@ class GemmaCompanionService extends ChangeNotifier {
     await _watchService?.stopWatching();
     await _speech.stop();
     await _tts.stop();
+    _listenRestartTimer?.cancel();
+    _listenRestartTimer = null;
+    _isStartingListen = false;
     _isListening = false;
     _awaitingInstruction = false;
     _instructionInFlight = false;
@@ -393,21 +473,37 @@ class GemmaCompanionService extends ChangeNotifier {
 
   Future<void> _ensureListening() async {
     if (!_isLive || _modelSpeaking) return;
+    // Prevent concurrent listen() calls — a leading guard.
+    if (_isStartingListen) return;
+    // Debounce: don't restart within 700ms of the last attempt.
+    // This catches cases where onStatus fires multiple times rapidly.
+    final now = DateTime.now();
+    if (_lastListenAttempt != null &&
+        now.difference(_lastListenAttempt!) < const Duration(milliseconds: 700)) {
+      return;
+    }
     try {
       if (!_speech.isListening) {
+        _isStartingListen = true;
+        _lastListenAttempt = DateTime.now();
         debugPrint('[Speech] Restarting listener...');
         await _startContinuousListening();
       }
     } catch (e) {
       debugPrint('[Speech] Restart failed: $e');
+    } finally {
+      _isStartingListen = false;
     }
   }
+  
 
   Future<void> _startContinuousListening() async {
     if (!_speech.isAvailable) {
       debugPrint('[Speech] Not available on this device');
       return;
     }
+    _lastPartialTranscript = '';
+_partialConsumed = true;
 
     final locale = _localeForLanguage(_sourceLanguage);
     final locales = await _speech.locales();
@@ -432,43 +528,51 @@ class GemmaCompanionService extends ChangeNotifier {
     );
   }
 
-  void _onSpeechResult(stt.SpeechRecognitionResult result) {
-    final words = result.recognizedWords;
-    _liveTranscript = words;
-    _userSpeaking = !result.finalResult;
 
-    if (_mode == CompanionMode.fieldCompanion && _wakeWord.hasMatch(words)) {
-      unawaited(_interruptModel(showBanner: true));
-      if (!_awaitingInstruction) {
-        _awaitingInstruction = true;
-        _phase = SessionPhase.awaitingInstruction;
-        _statusMessage = 'Listening for your question...';
-      }
-    }
+void _onSpeechResult(stt.SpeechRecognitionResult result) {
+  final words = result.recognizedWords;
+  _liveTranscript = words;
+  _userSpeaking = !result.finalResult;
 
-    if (!result.finalResult) {
-      notifyListeners();
-      return;
-    }
-
-    _liveTranscript = '';
-    _userSpeaking = false;
-    notifyListeners();
-
-    if (words.trim().isEmpty) return;
-
-    debugPrint('[Speech] Final: $words');
-
-    if (_mode == CompanionMode.liveTranslate) {
-      unawaited(_handleTranslateSpeech(words.trim()));
-    } else {
-      unawaited(_handleFieldCompanionSpeech(words.trim()));
-    }
+  if (words.trim().isNotEmpty) {
+    _lastPartialTranscript = words.trim();
+    _partialConsumed = false; // there's now something worth salvaging if the session dies
+    debugPrint('🎤 [Speech] Partial: "$words"');
   }
 
+  if (_mode == CompanionMode.fieldCompanion &&
+      !_awaitingInstruction &&
+      _wakeWord.hasMatch(words)) {
+    debugPrint('👂 [Speech] Wake word detected in: "$words"');
+    unawaited(_interruptModel(showBanner: true));
+    _awaitingInstruction = true;
+    _phase = SessionPhase.awaitingInstruction;
+    _statusMessage = 'Listening for your question...';
+  }
+
+  if (!result.finalResult) {
+    notifyListeners();
+    return;
+  }
+
+  debugPrint('✅ [Speech] FINAL: "$words"');
+  _liveTranscript = '';
+  _userSpeaking = false;
+  _partialConsumed = true; // consumed via the normal path below
+  _lastPartialTranscript = '';
+  notifyListeners();
+
+  if (words.trim().isEmpty) return;
+
+  if (_mode == CompanionMode.liveTranslate) {
+    unawaited(_handleTranslateSpeech(words.trim()));
+  } else {
+    unawaited(_handleFieldCompanionSpeech(words.trim()));
+  }
+}
   Future<void> _handleFieldCompanionSpeech(String text) async {
     if (!_isLive) return;
-
+    try {
     String? instruction;
 
     if (_awaitingInstruction) {
@@ -482,6 +586,7 @@ class GemmaCompanionService extends ChangeNotifier {
           return;
         }
         instruction = text.trim();
+        debugPrint('🧭 [Instruction] Extracted: "$instruction"');
       }
       _awaitingInstruction = false;
       if (instruction.isEmpty) {
@@ -534,6 +639,16 @@ class GemmaCompanionService extends ChangeNotifier {
       _statusMessage = 'Vision error: $e';
       notifyListeners();
       unawaited(_ensureListening());
+    }
+  }
+  catch (e, st) {
+  debugPrint('❌ [Gemma] Field companion handling failed: $e\n$st');
+    _awaitingInstruction = false;
+    _instructionInFlight = false;
+    _watchService?.resumePeriodicFrames();
+    _setReadyStatus();
+    notifyListeners();
+    unawaited(_ensureListening());
     }
   }
 
@@ -707,6 +822,17 @@ class GemmaCompanionService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Called by the UI tap-to-interrupt button.
+  /// Stops TTS immediately and resumes listening.
+  Future<void> interruptSpeaking() async {
+    if (!_isLive) return;
+    debugPrint('[Gemma] Manual interrupt triggered');
+    await _tts.stop();
+    await _interruptModel(showBanner: true);
+    await _ensureListening();
+  }
+
+
   Future<void> runStorageCleanup() async {
     _statusMessage = 'Cleaning duplicate models...';
     notifyListeners();
@@ -772,6 +898,7 @@ class GemmaCompanionService extends ChangeNotifier {
   @override
   void dispose() {
     _interruptedBannerTimer?.cancel();
+    _listenRestartTimer?.cancel();
     _watchService?.removeListener(_onWatchUpdate);
     _watchService?.dispose();
     unawaited(_speech.stop());

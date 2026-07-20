@@ -90,25 +90,44 @@ class ModelStorageService {
   }) async {
     await initializeGemma();
 
-    final cleanup = await cleanupStorage();
-    final installed = cleanup.isInstalled ||
-        await FlutterGemma.isModelInstalled(canonicalModelId) ||
+    // Fast path: active model already loaded — nothing to do.
+    if (FlutterGemma.hasActiveModel()) {
+      debugPrint('[ModelStorage] Active model already loaded — fast path');
+      return ModelStorageInfo(
+        canonicalModelId: canonicalModelId,
+        isInstalled: true,
+        installedModels: await FlutterGemma.listInstalledModels(),
+        freedBytes: 0,
+        duplicatesRemoved: 0,
+        orphansRemoved: 0,
+      );
+    }
+
+    // Check if the model is already fully installed before touching anything.
+    // IMPORTANT: Do NOT run cleanupStorage() here — it would delete partial
+    // download files (*.litertlm.part) that background_downloader needs to
+    // resume an in-progress download, causing it to restart from 0% every launch.
+    final installedList = await FlutterGemma.listInstalledModels();
+    final isInstalled = installedList.contains(canonicalModelId) ||
         FlutterGemma.hasActiveModel();
 
-    if (installed) {
-      debugPrint('[ModelStorage] Using cached model — skip download');
-      if (!FlutterGemma.hasActiveModel()) {
-        debugPrint('[ModelStorage] Registering cached model as active...');
-        await FlutterGemma.installModel(
-          modelType: ModelType.gemma4,
-          fileType: ModelFileType.litertlm,
-        )
-            .fromNetwork(modelUrl)
-            .install();
-      }
+    if (isInstalled) {
+      debugPrint('[ModelStorage] Using cached model — registering as active (no download)');
+      // Run cleanup now that we know the model is fully installed —
+      // safe to remove duplicates/orphans at this point.
+      final cleanup = await cleanupStorage();
+      // installModel().fromNetwork().install() is idempotent:
+      // it checks isInstalled(filename) first, skips download if already done,
+      // and just calls setActiveModel internally.
+      await FlutterGemma.installModel(
+        modelType: ModelType.gemma4,
+        fileType: ModelFileType.litertlm,
+      ).fromNetwork(modelUrl).install();
       return cleanup;
     }
 
+    // Model not installed yet — download it.
+    // Skip cleanup entirely during download to preserve the partial file.
     debugPrint('[ModelStorage] Downloading $canonicalModelId...');
     await FlutterGemma.installModel(
       modelType: ModelType.gemma4,
@@ -118,14 +137,15 @@ class ModelStorageService {
         .withProgress((progress) => onProgress?.call(progress))
         .install();
 
+    // Cleanup is safe now — download completed successfully.
     final postCleanup = await cleanupStorage();
     return ModelStorageInfo(
       canonicalModelId: canonicalModelId,
       isInstalled: true,
       installedModels: postCleanup.installedModels,
-      freedBytes: cleanup.freedBytes + postCleanup.freedBytes,
-      duplicatesRemoved: cleanup.duplicatesRemoved + postCleanup.duplicatesRemoved,
-      orphansRemoved: cleanup.orphansRemoved + postCleanup.orphansRemoved,
+      freedBytes: postCleanup.freedBytes,
+      duplicatesRemoved: postCleanup.duplicatesRemoved,
+      orphansRemoved: postCleanup.orphansRemoved,
     );
   }
 
